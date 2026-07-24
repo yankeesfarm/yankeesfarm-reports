@@ -20,6 +20,9 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Install headless browser
+        run: python -m playwright install --with-deps chromium
+
       - name: Generate reports
         run: python run_reports.py
 
@@ -35,6 +38,19 @@ jobs:
           from: YankeesFarm Bot
           html_body: file://reports/rookie_report.md
           convert_markdown: true
+
+      - name: Email Affiliate report
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: smtp.gmail.com
+          server_port: 465
+          username: ${{ secrets.EMAIL_ADDRESS }}
+          password: ${{ secrets.EMAIL_PASSWORD }}
+          subject: "YankeesFarm Affiliate Report — ${{ github.run_id }}"
+          to: ${{ secrets.EMAIL_TO }}
+          from: YankeesFarm Bot
+          html_body: file://reports/affiliate_report.md
+          convert_markdown: true          convert_markdown: true
 
       - name: Email Affiliate report
         uses: dawidd6/action-send-mail@v3
