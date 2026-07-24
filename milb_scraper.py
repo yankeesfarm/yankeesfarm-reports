@@ -1,18 +1,23 @@
 """
-YankeesFarm weekly stat scraper.
+YankeesFarm weekly stat scraper (v2).
 
-Pulls hitting/pitching tables from MiLB.com team stat pages, builds combined
-Top 10 leaderboards across a group of teams, and returns report text ready
-to email.
+MiLB.com's stat tables are filled in by JavaScript after the page loads --
+a plain HTTP request (like Python's `requests` library) only gets an empty
+shell with no rows. This version uses Playwright, which drives a real
+headless Chromium browser, waits for the table to actually render, then
+reads the finished page.
 
-NOTE: MiLB.com's table markup can change without notice. This was built by
-inspecting real pages on 2026-07-23. If parsing breaks, the most likely
-fix is in `clean_name()` or the header-matching in `parse_table()`.
+NOTE: I built this by inspecting real pages once; I could not run this
+exact script against milb.com from my own environment before handing it
+to you. Run `python run_reports.py` locally and check the output files
+before trusting the Monday automation.
 """
 
 import re
-import requests
+import time
+
 from bs4 import BeautifulSoup
+from playwright.sync_api import sync_playwright
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (compatible; YankeesFarmBot/1.0; +https://yankeesfarmreport.com)"
@@ -56,9 +61,48 @@ AFFILIATE_TEAMS = {
     },
 }
 
-# Minimums so tiny-sample-size call-ups don't hijack rate-stat leaderboards.
 MIN_AB = 40
 MIN_IP = 15.0
+
+
+# ---------------------------------------------------------------------------
+# Browser-driven fetching
+# ---------------------------------------------------------------------------
+
+def render_page_html(page, url):
+    """Load a URL in the headless browser and wait for the stats table
+    to actually populate before grabbing the HTML."""
+    page.goto(url, wait_until="networkidle", timeout=45000)
+    try:
+        page.wait_for_selector("table tbody tr", timeout=20000)
+    except Exception:
+        # Table never showed up -- return whatever we have so the caller
+        # can log an empty result rather than crash the whole run.
+        return page.content()
+    # Give any late-arriving rows a moment to settle.
+    time.sleep(1)
+    return page.content()
+
+
+def click_through_pagination(page, max_pages=8):
+    """MiLB.com paginates long rosters with a clickable 'Next' control
+    rather than a URL parameter. Collect HTML from each page."""
+    htmls = [page.content()]
+    for _ in range(max_pages - 1):
+        next_button = page.locator(
+            'button[aria-label*="Next" i], a[aria-label*="Next" i], button:has-text(">")'
+        ).first
+        if next_button.count() == 0:
+            break
+        try:
+            if next_button.is_disabled():
+                break
+            next_button.click()
+            page.wait_for_timeout(1500)
+            htmls.append(page.content())
+        except Exception:
+            break
+    return htmls
 
 
 # ---------------------------------------------------------------------------
@@ -66,8 +110,7 @@ MIN_IP = 15.0
 # ---------------------------------------------------------------------------
 
 def ip_to_outs(ip_str):
-    """Convert MiLB's '.1'/'.2' innings notation (thirds) to a float."""
-    ip_str = ip_str.strip()
+    ip_str = (ip_str or "").strip()
     if not ip_str:
         return 0.0
     whole, _, frac = ip_str.partition(".")
@@ -76,35 +119,42 @@ def ip_to_outs(ip_str):
     return whole + frac / 3.0
 
 
+NAME_PATTERN = re.compile(r"^([A-Za-z.'\-]+)[A-Z]\s+([A-Za-z.'\-]+)\2$")
+
+
 def clean_name(raw):
     """
     MiLB.com repeats player names in the markup for accessibility
-    (visible label + sortable label), which often collapses into
-    something like 'CarlosC BelloBello'. This tries to recover a clean
-    'First Last'.
+    (e.g. 'CarlosC BelloBello' really means 'Carlos Bello'). Recover the
+    clean version; if the pattern doesn't match, return the raw text
+    rather than dropping it, so at least something shows up.
     """
+    raw = re.sub(r"[\u200b\u200c\u200d\ufeff]", "", raw)  # strip invisible chars
     raw = re.sub(r"\s+", " ", raw).strip()
-    # Pattern: FirstFirstInitial LastLast  ->  First Last
-    m = re.match(r"^([A-Za-z\.'\-]+)[A-Z] ([A-Za-z\.'\-]+)\2$", raw)
+    m = NAME_PATTERN.match(raw)
     if m:
         return f"{m.group(1)} {m.group(2)}"
-    # Fallback: if the string is literally "XY" where the back half repeats,
-    # try splitting in half.
-    if len(raw) % 2 == 0:
-        half = len(raw) // 2
-        if raw[:half] == raw[half:]:
-            return raw[:half]
     return raw
 
 
-def parse_table(html):
-    """Parse a MiLB.com stats table into a list of row dicts keyed by header."""
+def parse_table_html(html):
+    """Parse a rendered MiLB.com stats table into a list of row dicts."""
     soup = BeautifulSoup(html, "lxml")
     table = soup.find("table")
-    if table is None:
+    if table is None or table.find("thead") is None or table.find("tbody") is None:
         return []
 
-    headers = [th.get_text(strip=True) for th in table.find("thead").find_all("th")]
+    raw_headers = [th.get_text(" ", strip=True) for th in table.find("thead").find_all("th")]
+    # Header cells often duplicate their own label (mobile + desktop
+    # versions), e.g. "AB AB" or "PLAYER PLAYER" -- collapse that.
+    headers = []
+    for h in raw_headers:
+        parts = h.split()
+        if len(parts) == 2 and parts[0] == parts[1]:
+            headers.append(parts[0])
+        else:
+            headers.append(h)
+
     rows = []
     for tr in table.find("tbody").find_all("tr"):
         cells = tr.find_all("td")
@@ -112,39 +162,27 @@ def parse_table(html):
             continue
         row = {}
         for header, cell in zip(headers, cells):
-            link = cell.find("a")
-            if link:
-                row[header] = clean_name(link.get_text(strip=True))
+            player_link = cell.find("a", href=re.compile(r"/player/"))
+            if player_link:
+                row[header] = clean_name(player_link.get_text(" ", strip=True))
             else:
                 row[header] = cell.get_text(strip=True)
         rows.append(row)
     return rows
 
 
-def fetch_rows(url):
-    resp = requests.get(url, headers=HEADERS, timeout=30)
-    resp.raise_for_status()
-    return parse_table(resp.text)
-
-
-def fetch_all_pages(url, max_pages=5):
-    """Follow simple ?page=N pagination if present. MiLB.com's pagination
-    may be client-side (JS) in which case this will just return page 1 --
-    verify manually for large affiliate rosters."""
+def fetch_all_rows(page, url):
+    render_page_html(page, url)  # initial load + wait for table
+    htmls = click_through_pagination(page)
     all_rows = []
-    seen = set()
-    for page in range(1, max_pages + 1):
-        page_url = url if page == 1 else f"{url}{'&' if '?' in url else '?'}page={page}"
-        rows = fetch_rows(page_url)
-        if not rows:
-            break
-        key = tuple(r.get("PLAYER", "") for r in rows)
-        if key in seen:
-            break  # pagination isn't real, site returned same data again
-        seen.add(key)
+    seen_signatures = set()
+    for html in htmls:
+        rows = parse_table_html(html)
+        sig = tuple(r.get("PLAYER", "") for r in rows)
+        if sig in seen_signatures:
+            continue
+        seen_signatures.add(sig)
         all_rows.extend(rows)
-        if len(rows) < 25:  # heuristic: short page likely means last page
-            break
     return all_rows
 
 
@@ -159,20 +197,20 @@ def to_num(val, default=0.0):
         return default
 
 
-def collect_hitters(team_urls):
+def collect_hitters(team_urls, page):
     all_hitters = []
     for team, urls in team_urls.items():
-        for row in fetch_all_pages(urls["hitting"]):
+        for row in fetch_all_rows(page, urls["hitting"]):
             row["_team"] = team
             row["_AB"] = to_num(row.get("AB"))
             all_hitters.append(row)
     return all_hitters
 
 
-def collect_pitchers(team_urls):
+def collect_pitchers(team_urls, page):
     starters, relievers = [], []
     for team, urls in team_urls.items():
-        for row in fetch_all_pages(urls["pitching"]):
+        for row in fetch_all_rows(page, urls["pitching"]):
             row["_team"] = team
             row["_IP"] = ip_to_outs(row.get("IP", "0"))
             gs = int(to_num(row.get("GS")))
@@ -180,7 +218,7 @@ def collect_pitchers(team_urls):
     return starters, relievers
 
 
-def top10(rows, key, reverse=True, min_field=None, min_value=None, fmt="{:.0f}"):
+def top10(rows, key, reverse=True, min_field=None, min_value=None):
     pool = rows
     if min_field is not None:
         pool = [r for r in rows if to_num(r.get(min_field)) >= min_value]
@@ -189,11 +227,10 @@ def top10(rows, key, reverse=True, min_field=None, min_value=None, fmt="{:.0f}")
 
 
 def top10_rate9(rows, numerator_key, min_field, min_value, best_low=False):
-    """Top 10 for a per-9 rate stat we compute ourselves (K/9, BB/9)."""
-    pool = [r for r in rows if r.get("_IP", 0) >= min_value]
+    pool = [r for r in rows if r.get(min_field, 0) >= min_value]
     scored = []
     for r in pool:
-        ip = r.get("_IP", 0)
+        ip = r.get(min_field, 0)
         if ip <= 0:
             continue
         rate = to_num(r.get(numerator_key)) * 9 / ip
@@ -203,6 +240,8 @@ def top10_rate9(rows, numerator_key, min_field, min_value, best_low=False):
 
 
 def format_list(pairs, decimals=0):
+    if not pairs:
+        return "(no qualifying players found)"
     lines = []
     for name, val in pairs:
         if decimals == 3:
@@ -215,8 +254,14 @@ def format_list(pairs, decimals=0):
 
 
 def build_report(team_urls, title):
-    hitters = collect_hitters(team_urls)
-    starters, relievers = collect_pitchers(team_urls)
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page(user_agent=HEADERS["User-Agent"])
+
+        hitters = collect_hitters(team_urls, page)
+        starters, relievers = collect_pitchers(team_urls, page)
+
+        browser.close()
 
     sections = [f"# {title}", ""]
 
@@ -251,8 +296,7 @@ def build_report(team_urls, title):
             top10(group_rows, "WHIP", reverse=False, min_field="_IP", min_value=MIN_IP), decimals=2))
         sections.append("")
         sections.append("### Innings Pitched")
-        sections.append(format_list(
-            [(n, v) for n, v in top10(group_rows, "_IP")]))
+        sections.append(format_list(top10(group_rows, "_IP")))
         sections.append("")
         sections.append("### Strikeouts")
         sections.append(format_list(top10(group_rows, "SO")))
