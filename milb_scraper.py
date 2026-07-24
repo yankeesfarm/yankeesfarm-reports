@@ -71,16 +71,23 @@ MIN_IP = 15.0
 
 def render_page_html(page, url):
     """Load a URL in the headless browser and wait for the stats table
-    to actually populate before grabbing the HTML."""
-    page.goto(url, wait_until="networkidle", timeout=45000)
+    to actually populate before grabbing the HTML.
+
+    We wait for "domcontentloaded" rather than "networkidle" -- MiLB.com
+    keeps background requests (ads/analytics) running indefinitely, so
+    networkidle can time out even once the table itself is fully loaded.
+    Instead we wait for the actual table rows to show up, which is the
+    thing we really care about.
+    """
+    page.goto(url, wait_until="domcontentloaded", timeout=60000)
     try:
-        page.wait_for_selector("table tbody tr", timeout=20000)
+        page.wait_for_selector("table tbody tr", timeout=30000)
     except Exception:
         # Table never showed up -- return whatever we have so the caller
         # can log an empty result rather than crash the whole run.
         return page.content()
     # Give any late-arriving rows a moment to settle.
-    time.sleep(1)
+    time.sleep(1.5)
     return page.content()
 
 
